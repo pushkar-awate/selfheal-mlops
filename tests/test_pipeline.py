@@ -80,9 +80,33 @@ def test_real_elec2_pipeline():
           % (res["promotions"], res["blocked"], res["worst"]))
 
 
+def test_rollback_restores_previous_model():
+    reg = make_reg()
+    v0, m0 = reg.version, reg.current
+    Xtr, ytr = make_batch(n=300, drift=1.0, seed=7)
+    newer = LogisticRegression().fit(Xtr, ytr)
+    reg.promote(newer)
+    assert reg.version == v0 + 1 and reg.current is newer, "promote should advance to the new model"
+    reg.rollback()
+    assert reg.version == v0 and reg.current is m0, "rollback must restore the previous model and version"
+    assert reg.rollbacks == 1
+    print("PASS: rollback restores the previous model (v%d -> back to v%d)" % (v0 + 1, reg.version))
+
+
+def test_rollback_is_safe_with_no_history():
+    reg = make_reg()
+    v0, m0 = reg.version, reg.current
+    reg.rollback()
+    assert reg.version == v0 and reg.current is m0, "rollback with empty history must be a no-op"
+    assert reg.rollbacks == 0
+    print("PASS: rollback with no history is a safe no-op")
+
+
 if __name__ == "__main__":
     test_heals_after_drift()
     test_guardrail_blocks_worse_candidate()
     test_healthy_batch_only_monitors()
     test_real_elec2_pipeline()
+    test_rollback_restores_previous_model()
+    test_rollback_is_safe_with_no_history()
     print("\nAll tests passed.")
