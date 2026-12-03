@@ -1,10 +1,14 @@
 """The self-healing controller: a ControllerBrain + tools on agentcore.
 
 Per incoming batch the agent runs one episode:
-  assess_health -> (retrain -> promote) if unhealthy, else monitor -> finish
-The promote step carries the key guardrail: a candidate is only promoted if it
-beats the current model on a held-out set, so a bad retrain can never degrade
-production. Every decision lands in the ledger.
+  assess_health -> if unhealthy: consider_rollback -> (retrain -> promote)
+                   else: monitor -> finish
+Two safety levers. The promote step only promotes a candidate that beats the
+current model on a held-out set, so a bad retrain can never degrade production.
+When the live model degrades, consider_rollback reverts to the last known-good
+version first, but only when that older version actually scores better on the
+current batch; otherwise the controller retrains. Every decision lands in the
+ledger.
 """
 from __future__ import annotations
 
@@ -57,13 +61,18 @@ class ControllerBrain(Brain):
         drift, acc = sig.get("drift", 0.0), sig.get("acc", 1.0)
         unhealthy = drift > self.drift_threshold or acc < self.acc_floor
         if unhealthy:
+            if "consider_rollback" not in done:
+                return Decision("consider_rollback", {"floor": self.acc_floor},
+                                "degraded: try the last good version before retraining")
             if "retrain" not in done:
                 return Decision("retrain", {},
-                                "drift %.2f / acc %.2f breached thresholds -> retrain"
+                                "drift %.2f / acc %.2f not restored by rollback -> retrain"
                                 % (drift, acc))
             if "promote" not in done:
                 return Decision("promote", {}, "evaluate candidate; promote only if better")
             return Decision("finish", {}, "healed")
+        if sig.get("action") == "rolled_back":
+            return Decision("finish", {}, "healed by rollback to the last good version")
         if "monitor" not in done:
             return Decision("monitor", {}, "healthy: drift %.2f / acc %.2f" % (drift, acc))
         return Decision("finish", {}, "healthy")
@@ -121,6 +130,37 @@ def promote(state, **kw):
     return result
 
 
+def consider_rollback(state, floor=ACC_FLOOR, **kw):
+    """Revert to the last promoted model, but only if it does better right now.
+
+    Peeks at the previous version without committing. It reverts only when that
+    version clears the accuracy floor on the current batch and beats the live
+    model, so a rollback never swaps in a model that is also bad. Fixes a model
+    regression; genuine data drift still falls through to retrain.
+    """
+    ctx = state["context"]
+    reg = ctx["registry"]
+    X, y = ctx["batch"]
+    if not reg.history:
+        state["signals"]["rollback"] = "no_history"
+        return {"action": "no_rollback", "reason": "no previous version"}
+    _, prev_model = reg.history[-1]
+    prev_acc = prev_model.accuracy(X, y)
+    cur_acc = reg.current.accuracy(X, y)
+    if prev_acc >= floor and prev_acc > cur_acc:
+        reg.rollback()                                # restores prev model + version
+        state["signals"]["acc"] = prev_acc            # the restored model is live now
+        state["signals"]["action"] = "rolled_back"
+        result = {"action": "rolled_back", "restored_acc": round(prev_acc, 3),
+                  "version": reg.version}
+    else:
+        state["signals"]["rollback"] = "rejected"
+        result = {"action": "no_rollback", "live": round(cur_acc, 3),
+                  "previous": round(prev_acc, 3)}
+    state["artifacts"]["rollback"] = result
+    return result
+
+
 def monitor(state, **kw):
     state["signals"]["action"] = "monitor"
     return {"action": "monitor"}
@@ -134,5 +174,7 @@ def build_registry_tools():
                  "Train a candidate model on the freshly labeled batch.")
     reg.register("promote", promote,
                  "Promote the candidate only if it beats the current model (guardrail).")
+    reg.register("consider_rollback", consider_rollback,
+                 "Revert to the last good version when it does better on this batch.")
     reg.register("monitor", monitor, "Record a healthy check; make no change.")
     return reg

@@ -102,6 +102,28 @@ def test_rollback_is_safe_with_no_history():
     print("PASS: rollback with no history is a safe no-op")
 
 
+def test_controller_rolls_back_a_regressed_model():
+    reg = make_reg()
+    good = reg.current
+    r = random.Random(3)
+    Xg = [[r.gauss(0, 1), r.gauss(0, 1)] for _ in range(300)]
+    yg = [r.randint(0, 1) for _ in range(300)]          # garbage labels -> ~chance model
+    bad = LogisticRegression().fit(Xg, yg)
+    reg.promote(bad)                                     # live is now the bad model (v2)
+    assert reg.current is bad and reg.version == 2
+
+    batch = make_batch(n=300, drift=0.0, seed=1)         # no drift: the model regressed, not the data
+    holdout = make_batch(n=300, drift=0.0, seed=2)
+    assert reg.current.accuracy(*batch) < 0.80, "setup: live model should be unhealthy here"
+    assert good.accuracy(*batch) >= 0.80, "setup: the previous version should be healthy here"
+
+    state = run_episode(reg, batch, holdout)
+    assert state["signals"]["action"] == "rolled_back", "controller should revert, not retrain"
+    assert reg.current is good and reg.version == 1, "live model must be the restored good version"
+    assert reg.rollbacks == 1 and reg.promotions == 0, "rollback only, no retrain or promote"
+    print("PASS: controller rolls back a regressed model instead of retraining (v2 -> v1)")
+
+
 if __name__ == "__main__":
     test_heals_after_drift()
     test_guardrail_blocks_worse_candidate()
@@ -109,4 +131,5 @@ if __name__ == "__main__":
     test_real_elec2_pipeline()
     test_rollback_restores_previous_model()
     test_rollback_is_safe_with_no_history()
+    test_controller_rolls_back_a_regressed_model()
     print("\nAll tests passed.")

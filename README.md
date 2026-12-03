@@ -61,10 +61,14 @@ Each window of data is one agent episode on `agentcore`:
 
 1. **Perceive / assess_health** - measure feature drift (vs the current serving
    distribution) and the live model's accuracy.
-2. **Reason** - the `ControllerBrain` policy: heal if drift or accuracy breaches
-   thresholds, else monitor.
-3. **Act** - retrain a candidate on the freshly labeled window.
-4. **Verify / guardrail** - promote the candidate **only if** it beats the
+2. **Reason** - the `ControllerBrain` policy: if drift or accuracy breaches
+   thresholds the model is unhealthy and the controller heals; otherwise it
+   monitors.
+3. **Heal, cheapest lever first** - `consider_rollback` reverts to the last
+   known-good version when that older model actually scores better on the
+   current window (the model regressed, not the data). Genuine drift falls
+   through to a retrain on the freshly labeled window.
+4. **Guardrail** - promote the retrained candidate **only if** it beats the
    current model on the next (held-out) window; otherwise keep the current model
    and record that the guardrail blocked a non-improvement.
 5. **Remember** - append the decision to `decisions.jsonl`.
@@ -112,7 +116,7 @@ distributed via scikit-multiflow.
 agentcore/   reusable core, shared with jobfit-agent (loop, brain, tools, memory, guardrails)
 mlops/       model.py, data.py (synthetic), data_real.py (ELEC2 loader),
              controller.py, pipeline.py (shared runner), run.py, data_files/elec2.csv
-tests/       heal, guardrail-block, healthy-monitor, and real-ELEC2 tests
+tests/       heal, guardrail-block, healthy-monitor, rollback, and real-ELEC2 tests
 docs/        scaling-to-k8s.md
 streamlit_app.py   the live web UI
 ```
